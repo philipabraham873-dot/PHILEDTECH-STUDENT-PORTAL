@@ -530,7 +530,7 @@ function studentPercentageForTerm(studentId, term, session){
   const scs = schoolData.scores.filter(sc => sc.studentId===studentId && sameTermSession(sc, term, session, DEFAULT_SESSION) && subs.includes(sc.subject));
   if(!scs.length) return null;
   const total = scs.reduce((a,b)=>a+(parseFloat(b.total)||0),0);
-  return (total/(scs.length*100))*100;
+  return (total/(subs.length*100))*100;
 }
 
 // Session-to-date average as of `term`, matching the admin app's
@@ -630,8 +630,27 @@ function getSubjectsForClassStream(cls, stream, classSubjects){
 function sameTermSession(rec, term, session, defaultSession){
   return rec.term === term && (rec.session || defaultSession) === session;
 }
+// Core vs elective, set by the admin under Subject Registration (classCore).
+// Same fallback as the admin app when a class was never set up there.
+const CORE_SUBJECT_RX = /^(mathematics|maths?|english( studies| language)?|civic education)$/i;
+function isCoreSubject(cls, sub, stream){
+  const cc = (typeof schoolData !== "undefined" && schoolData.classCore) || {};
+  const ck = classSubjectKey(cls, stream);
+  if(Array.isArray(cc[ck])) return cc[ck].includes(sub);
+  if(!/^SSS/.test(cls)) return true;
+  return CORE_SUBJECT_RX.test(String(sub).trim());
+}
+// The subjects THIS student actually takes: the class list minus any elective
+// the admin unticked for them (skipSubjects). Core subjects always count.
+// Nursery / Primary classes are headed by the Head Teacher, not the Principal.
+function isPrimarySectionClass(cls){
+  return /^\s*(nursery|primary|pry|kg\b|kindergarten|creche|crèche|reception|pre-?school)/i.test(String(cls || ""));
+}
+function headTitleFor(cls){ return isPrimarySectionClass(cls) ? "Head Teacher" : "Principal"; }
 function getSubjectsForClass(stu, classSubjects){
-  return getSubjectsForClassStream(stu.className, stu.stream, classSubjects);
+  const skip = Array.isArray(stu.skipSubjects) ? stu.skipSubjects : [];
+  return getSubjectsForClassStream(stu.className, stu.stream, classSubjects)
+    .filter(sub => isCoreSubject(stu.className, sub, stu.stream) || !skip.includes(sub));
 }
 function formatOrdinalDate(dateStr){
   if(!dateStr) return "";
@@ -815,10 +834,10 @@ function buildReportCardPage(stu, term, session){
     const sScores = schoolData.scores.filter(sc => sc.studentId===s.id && sameTermSession(sc, term, session, DEFAULT_SESSION) && sSubs.includes(sc.subject));
     const total = sScores.reduce((a,b)=>a+(parseFloat(b.total)||0),0);
     const count = sScores.length;
-    return { id: s.id, total, avg: count>0 ? total/count : 0 };
+    return { id: s.id, total, avg: sSubs.length>0 ? total/sSubs.length : 0 };
   }).sort((a,b)=> isSenior ? (b.avg-a.avg || b.total-a.total) : (b.total-a.total)); // ties on average are broken by whoever scored the higher raw total
   const studentTotal = (classRanked.find(s=>s.id===stu.id)||{total:0}).total;
-  const subjectCount = schoolData.scores.filter(sc=>sc.studentId===stu.id && sameTermSession(sc, term, session, DEFAULT_SESSION) && subs.includes(sc.subject)).length;
+  const subjectCount = subs.length; // subjects this student takes (matches the admin report card)
   const percentageNum = subjectCount > 0 ? (studentTotal/(subjectCount*100))*100 : 0;
   const percentage = percentageNum.toFixed(1);
   const cumAvg = cumulativeAverageForTerm(stu.id, term, session);
@@ -994,7 +1013,7 @@ function buildReportCardPage(stu, term, session){
     </div>
     <div class="rx"></div>
     <div class="rl" style="margin-top:4px;">
-      <label>${/^(nursery|primary)/i.test(stu.className) ? "HEAD TEACHER'S REMARKS" : "PRINCIPAL'S REMARKS"}</label>
+      <label>${headTitleFor(stu.className).toUpperCase()}'S REMARKS</label>
       <div class="ul">${princRem}</div>
     </div>
     <div class="rx"></div>
@@ -1006,7 +1025,7 @@ function buildReportCardPage(stu, term, session){
 </div>`;
 }
 
-let schoolData = { students:[], scores:[], skills:[], remarks:[], classSubjects:{},
+let schoolData = { students:[], scores:[], skills:[], remarks:[], classSubjects:{}, classCore:{},
   schoolName:"", schoolInfo:"", schoolVision:"", schoolLogo:null, schoolStamp:null,
   principalSignature:null, reportCardColor:"#1565C0", principalName:"", teacherSignatures:{}, formMasters:{}, resumptionDate:"",
   fees:{}, feeStructure:{}, attendance:{}, announcements:[], resultsPublished:{}, reportWatermarkEnabled:false, cumulativeAverageEnabled:false,
@@ -1104,6 +1123,7 @@ async function loadStudentPortalDataAndEnter(code, id){
     skills: core.skills || [],
     remarks: core.remarks || [],
     classSubjects: subjectsDoc.classSubjects || {},
+    classCore: subjectsDoc.classCore || {},
     schoolName: settings.schoolName || "School",
     schoolInfo: settings.schoolInfo || "",
     schoolVision: settings.schoolVision || "",
@@ -1358,11 +1378,11 @@ function renderDashboard(){
     if(!isResultsPublished(term, session)){
       latestLabel = "Not yet uploaded";
     } else {
-      const subs = getSubjectsForClassStream(stu.className, stu.stream, schoolData.classSubjects);
+      const subs = getSubjectsForClass(stu, schoolData.classSubjects);
       const termScores = myScores.filter(s => sameTermSession(s, term, session, DEFAULT_SESSION) && subs.includes(s.subject));
       if(termScores.length){
         const total = termScores.reduce((a,b)=>a+(parseFloat(b.total)||0),0);
-        latestPct = (total/(termScores.length*100)*100).toFixed(1);
+        latestPct = (total/(subs.length*100)*100).toFixed(1);
         latestLabel = `${term}, ${session}`;
       }
     }
@@ -1600,7 +1620,7 @@ function renderResult(){
     return;
   }
 
-  const subs = getSubjectsForClassStream(stu.className, stu.stream, schoolData.classSubjects);
+  const subs = getSubjectsForClass(stu, schoolData.classSubjects);
   const isSenior = stu.className.startsWith("SSS");
 
   const myRows = subs.map(sub=>{
@@ -1616,16 +1636,16 @@ function renderResult(){
   // Class ranking (matches the admin app's report sheet logic)
   const classmates = schoolData.students.filter(s => s.className===stu.className && (!classUsesStreams(stu.className) || !stu.stream || s.stream===stu.stream));
   const ranked = classmates.map(s=>{
-    const sScores = schoolData.scores.filter(sc => sc.studentId===s.id && sameTermSession(sc, term, session, DEFAULT_SESSION) && subs.includes(sc.subject));
+    const sSubs = getSubjectsForClass(s, schoolData.classSubjects);
+    const sScores = schoolData.scores.filter(sc => sc.studentId===s.id && sameTermSession(sc, term, session, DEFAULT_SESSION) && sSubs.includes(sc.subject));
     const total = sScores.reduce((a,b)=>a+(parseFloat(b.total)||0),0);
-    const count = sScores.length;
-    return { id: s.id, total, avg: count>0 ? total/count : 0 };
+    return { id: s.id, total, avg: sSubs.length>0 ? total/sSubs.length : 0 };
   }).sort((a,b)=> isSenior ? (b.avg-a.avg || b.total-a.total) : (b.total-a.total)); // ties on average are broken by whoever scored the higher raw total
   const myTotal = (ranked.find(r=>r.id===stu.id)||{total:0}).total;
   const myRankIdx = ranked.findIndex(r=>r.id===stu.id);
   const position = computeRanks(ranked)[myRankIdx];
   const outOf = ranked.length;
-  const percentage = myRows.length ? (myTotal / (myRows.length*100) * 100) : 0;
+  const percentage = subs.length ? (myTotal / (subs.length*100) * 100) : 0;
   const overallGrade = getGrade(percentage);
 
   function subjectPosition(sub){
