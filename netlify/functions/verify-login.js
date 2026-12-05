@@ -1,15 +1,35 @@
-// netlify/functions/verify-login.js
+// netlify/functions/verify-login.js   (hardened version)
 //
-// Verifies Staff ID+PIN / Student ID+password / admin Sync-Code login
-// server-side, then mints a Firebase custom auth token carrying the
-// school's syncCode and the caller's role as claims. The client signs in
-// with that token instead of an anonymous session, so Firestore rules can
-// finally check WHO is asking, not just "is this some authenticated user."
+// Verifies Staff ID+PIN / Student ID+password / Admin Key login server-side,
+// then mints a Firebase custom auth token carrying the school's syncCode and
+// the caller's role as claims. Firestore rules read those claims.
 //
-// Setup (one time):
-//   1. In this Netlify site: npm install firebase-admin
-//   2. Add env var FIREBASE_SERVICE_ACCOUNT = the full JSON content of your
-//      Firebase service account key (Project settings > Service accounts).
+// What changed from the previous version
+//   1. The ADMIN login no longer accepts the Portal/Sync Code as its
+//      credential once a school has an Admin Key. The Portal Code is shared
+//      with every teacher, so before this anyone holding it could ask this
+//      function for an "admin" token and bypass every Firestore rule.
+//   2. New action "set-admin-key" creates or changes a school's Admin Key.
+//      First-time creation needs the SETUP_TOKEN Netlify environment variable
+//      (only you know it). Changing it later needs the current Admin Key.
+//   3. Failed-attempt counting is atomic and happens BEFORE the secret is
+//      checked, so many parallel guesses can no longer slip past the limit.
+//      Each account has its own small document (no shared hot spot).
+//   4. Secrets are compared in constant time and capped in length.
+//
+// Environment variables (Netlify > Site configuration > Environment variables)
+//   FIREBASE_SERVICE_ACCOUNT  full JSON of the Firebase service account key
+//   SETUP_TOKEN               long random string; needed to create a school's
+//                             first Admin Key (keep it secret)
+//   ALLOW_LEGACY_ADMIN        "true" (default) = a school that has NOT set an
+//                             Admin Key yet can still connect with its Portal
+//                             Code, as before. Set to "false" once every school
+//                             you run has an Admin Key.
+//
+// Server-only storage (clients can never read or write these paths because
+// your Firestore rules only match /schools/{code}/data/{doc}):
+//   schools/{code}/private/admin            { keyHash, keySalt, updatedAt }
+//   schools/{code}/loginAttempts/{account}  { count, windowStart, lockedUntil }
 
 const crypto = require("crypto");
 const admin = require("firebase-admin");
@@ -21,10 +41,6 @@ if (!admin.apps.length) {
 }
 const db = admin.firestore();
 
-// Allows this function to be called from your other portal domains (and from
-// the Electron admin app's file:// origin). Not a security boundary by
-// itself — the real protection is the PIN/password check below — this just
-// lets legitimate cross-origin browser requests through.
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
@@ -33,82 +49,85 @@ const CORS_HEADERS = {
 
 // Must match the browser's Web Crypto PBKDF2 params exactly:
 // PBKDF2-HMAC-SHA256, 210,000 iterations, 256-bit (32-byte) output.
+const PBKDF2_ITERATIONS = 210000;
+
+function pbkdf2Hex(secret, saltBuf) {
+  return crypto.pbkdf2Sync(String(secret), saltBuf, PBKDF2_ITERATIONS, 32, "sha256").toString("hex");
+}
+
+function safeEqualText(a, b) {
+  const x = Buffer.from(String(a), "utf8");
+  const y = Buffer.from(String(b), "utf8");
+  if (x.length !== y.length) return false;
+  return crypto.timingSafeEqual(x, y);
+}
+
 function verifyPbkdf2(secret, saltHex, expectedHashHex) {
   if (!saltHex || !expectedHashHex) return false;
-  const salt = Buffer.from(saltHex, "hex");
-  const derived = crypto.pbkdf2Sync(String(secret), salt, 210000, 32, "sha256");
-  return derived.toString("hex") === expectedHashHex;
+  return safeEqualText(pbkdf2Hex(secret, Buffer.from(saltHex, "hex")), expectedHashHex);
+}
+
+function newHash(secret) {
+  const salt = crypto.randomBytes(16);
+  return { hash: pbkdf2Hex(secret, salt), salt: salt.toString("hex") };
 }
 
 // ===== Brute-force lockout =====
-// Tracked per (syncCode + login type + ID) in a single small Firestore doc,
-// the same "one document per category" pattern the rest of this app already
-// uses. 5 wrong attempts within 15 minutes locks that specific account for
-// 15 minutes — a stranger guessing PINs gets stopped fast; a real user who
-// mistypes a couple of times is barely affected.
+// One small document per account. Every attempt is counted atomically BEFORE
+// the secret is checked; a correct login clears the counter. 5 tries per 15
+// minutes, then that account is locked for 15 minutes.
 const MAX_ATTEMPTS = 5;
 const WINDOW_MS = 15 * 60 * 1000;
 const LOCK_MS = 15 * 60 * 1000;
 
-function attemptsRef(syncCode) {
-  return db.collection("schools").doc(syncCode).collection("data").doc("loginAttempts");
+function attemptRef(syncCode, key) {
+  return db.collection("schools").doc(syncCode).collection("loginAttempts").doc(encodeURIComponent(key));
 }
 
-async function checkLockout(syncCode, key) {
-  const snap = await attemptsRef(syncCode).get();
-  const entry = snap.exists ? (snap.data().attempts || {})[key] : null;
-  if (entry && entry.lockedUntil && Date.now() < entry.lockedUntil) {
-    return Math.ceil((entry.lockedUntil - Date.now()) / 1000); // seconds remaining
-  }
-  return 0;
-}
-
-async function recordFailedAttempt(syncCode, key) {
-  const ref = attemptsRef(syncCode);
-  await db.runTransaction(async (tx) => {
+// Returns 0 when the attempt may go ahead, otherwise the seconds still locked.
+async function reserveAttempt(syncCode, key) {
+  const ref = attemptRef(syncCode, key);
+  return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
-    const data = snap.exists ? snap.data() : {};
-    const attempts = data.attempts || {};
     const now = Date.now();
-    let entry = attempts[key] || { count: 0, windowStart: now, lockedUntil: 0 };
-
-    if (!entry.windowStart || now - entry.windowStart > WINDOW_MS) {
-      entry = { count: 0, windowStart: now, lockedUntil: 0 };
+    let e = snap.exists ? snap.data() : null;
+    if (e && e.lockedUntil && now < e.lockedUntil) {
+      return Math.ceil((e.lockedUntil - now) / 1000);
     }
-    entry.count += 1;
-    if (entry.count >= MAX_ATTEMPTS) {
-      entry.lockedUntil = now + LOCK_MS;
+    if (!e || !e.windowStart || now - e.windowStart > WINDOW_MS) {
+      e = { count: 0, windowStart: now, lockedUntil: 0 };
     }
-    attempts[key] = entry;
-    tx.set(ref, { attempts }, { merge: true });
+    e.count += 1;
+    if (e.count > MAX_ATTEMPTS) {
+      e.lockedUntil = now + LOCK_MS;
+      tx.set(ref, e);
+      return Math.ceil(LOCK_MS / 1000);
+    }
+    tx.set(ref, e);
+    return 0;
   });
 }
 
 async function clearAttempts(syncCode, key) {
   try {
-    const ref = attemptsRef(syncCode);
-    await db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
-      if (!snap.exists) return;
-      const data = snap.data();
-      const attempts = data.attempts || {};
-      if (attempts[key]) {
-        delete attempts[key];
-        tx.set(ref, { attempts }, { merge: true });
-      }
-    });
-  } catch (e) {
-    console.error("clearAttempts failed (non-fatal):", e);
+    await attemptRef(syncCode, key).delete();
+  } catch (err) {
+    console.error("clearAttempts failed (non-fatal):", err);
   }
+}
+
+function json(statusCode, obj) {
+  return { statusCode, headers: CORS_HEADERS, body: JSON.stringify(obj) };
 }
 
 function lockedResponse(seconds) {
   const minutes = Math.ceil(seconds / 60);
-  return {
-    statusCode: 429,
-    headers: CORS_HEADERS,
-    body: JSON.stringify({ error: `Too many incorrect attempts. Try again in about ${minutes} minute${minutes === 1 ? "" : "s"}.` })
-  };
+  return json(429, { error: `Too many incorrect attempts. Try again in about ${minutes} minute${minutes === 1 ? "" : "s"}.` });
+}
+
+function clientIp(event) {
+  const h = event.headers || {};
+  return String(h["x-nf-client-connection-ip"] || h["client-ip"] || (h["x-forwarded-for"] || "").split(",")[0] || "unknown").trim();
 }
 
 exports.handler = async (event) => {
@@ -116,55 +135,130 @@ exports.handler = async (event) => {
     return { statusCode: 204, headers: CORS_HEADERS, body: "" };
   }
   if (event.httpMethod !== "POST") {
-    return { statusCode: 405, headers: CORS_HEADERS, body: JSON.stringify({ error: "Method not allowed." }) };
+    return json(405, { error: "Method not allowed." });
   }
 
   let body;
   try {
     body = JSON.parse(event.body || "{}");
   } catch {
-    return { statusCode: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: "Invalid request body." }) };
+    return json(400, { error: "Invalid request body." });
   }
 
-  const { syncCode, actorType, id, secret } = body;
+  const { syncCode, actorType, id, secret, newKey } = body;
   if (!syncCode || !actorType || !secret) {
-    return { statusCode: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: "Missing required fields." }) };
+    return json(400, { error: "Missing required fields." });
+  }
+  if (typeof syncCode !== "string" || syncCode.length > 60 || syncCode.includes("/")) {
+    return json(400, { error: "Invalid Portal Code." });
+  }
+  if (String(secret).length > 200) {
+    return json(400, { error: "Invalid credentials." });
+  }
+  if ((actorType === "teacher" || actorType === "student") && (!id || String(id).length > 60)) {
+    return json(400, { error: "Missing required fields." });
   }
 
   try {
-    const dataRef = db.collection("schools").doc(syncCode).collection("data");
+    const schoolRef = db.collection("schools").doc(syncCode);
+    const dataRef = schoolRef.collection("data");
+    const adminKeyRef = schoolRef.collection("private").doc("admin");
 
-    // ---- Admin device: knowing the Sync Code is the credential, same as
-    // today's behaviour — this just moves the check server-side so the
-    // resulting session gets a real "admin" claim instead of a free
-    // anonymous one that also happens to work for every other school.
-    // Works for brand-new Sync Codes too (setting up a new school for the
-    // first time), not just reconnecting to an existing one — the code
-    // matching itself is the actual credential here, nothing else to check.
+    // ---- Admin device --------------------------------------------------
     if (actorType === "admin") {
-      const lockKey = "admin:" + syncCode;
-      const lockedFor = await checkLockout(syncCode, lockKey);
+      // Per account AND per caller address: the Admin Key is long, so guessing
+      // is hopeless, and this stops a stranger locking the real admin out.
+      const lockKey = "admin:" + clientIp(event);
+      const lockedFor = await reserveAttempt(syncCode, lockKey);
       if (lockedFor > 0) return lockedResponse(lockedFor);
 
-      if (String(secret) !== String(syncCode)) {
-        await recordFailedAttempt(syncCode, lockKey);
-        return { statusCode: 401, headers: CORS_HEADERS, body: JSON.stringify({ error: "Incorrect Portal/Sync Code." }) };
+      const keySnap = await adminKeyRef.get();
+      let ok = false;
+      if (keySnap.exists && keySnap.data().keyHash) {
+        // This school has an Admin Key: the Portal Code alone is NOT enough.
+        ok = verifyPbkdf2(secret, keySnap.data().keySalt, keySnap.data().keyHash);
+      } else if (process.env.ALLOW_LEGACY_ADMIN !== "false") {
+        // Transition mode for schools that have not set an Admin Key yet.
+        ok = safeEqualText(secret, syncCode);
+      } else {
+        return json(401, {
+          error: "This school has no Admin Key yet. Create one in Settings > Multi-Device Sync.",
+          code: "admin_key_required"
+        });
+      }
+      if (!ok) {
+        return json(401, {
+          error: keySnap.exists ? "Incorrect Admin Key." : "Incorrect Portal/Sync Code.",
+          code: keySnap.exists ? "admin_key_required" : undefined
+        });
       }
       await clearAttempts(syncCode, lockKey);
       const token = await admin.auth().createCustomToken("admin-" + syncCode, {
         schoolCode: syncCode,
         role: "admin"
       });
-      return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify({ token }) };
+      return json(200, { token });
     }
 
-    // ---- Teacher / leadership / bursar: verified against the hashed PIN
-    // already stored in teacherAccounts. Falls back to legacy plaintext PINs
-    // (from before hashing was added) and migrates them to a hash right here
-    // on success, so plaintext never lingers past this login.
+    // ---- Create / change the Admin Key ---------------------------------
+    // secret = the SETUP_TOKEN (first time) or the current Admin Key (change).
+    if (actorType === "set-admin-key") {
+      if (typeof newKey !== "string" || newKey.length < 12 || newKey.length > 200) {
+        return json(400, { error: "The new Admin Key must be at least 12 characters." });
+      }
+      const lockKey = "setkey:" + clientIp(event);
+      const lockedFor = await reserveAttempt(syncCode, lockKey);
+      if (lockedFor > 0) return lockedResponse(lockedFor);
+
+      const keySnap = await adminKeyRef.get();
+      let ok = false;
+      if (keySnap.exists && keySnap.data().keyHash) {
+        ok = verifyPbkdf2(secret, keySnap.data().keySalt, keySnap.data().keyHash);
+      } else {
+        const setup = process.env.SETUP_TOKEN;
+        ok = !!setup && setup.length >= 16 && safeEqualText(secret, setup);
+      }
+      if (!ok) {
+        return json(401, { error: keySnap.exists ? "Current Admin Key is incorrect." : "Setup token is incorrect." });
+      }
+      const { hash, salt } = newHash(newKey);
+      await adminKeyRef.set({ keyHash: hash, keySalt: salt, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      await clearAttempts(syncCode, lockKey);
+      return json(200, { ok: true });
+    }
+
+    // ---- Sign everyone out ----------------------------------------------
+    // Needs the Admin Key. Cancels the logins of this school's admin devices
+    // and all staff, so anything issued earlier (for example by someone who
+    // used the old Portal-Code-only admin login) stops working within the hour.
+    // Staff and the admin simply log in again.
+    if (actorType === "revoke-sessions") {
+      const lockKey = "revoke:" + clientIp(event);
+      const lockedFor = await reserveAttempt(syncCode, lockKey);
+      if (lockedFor > 0) return lockedResponse(lockedFor);
+
+      const keySnap = await adminKeyRef.get();
+      if (!keySnap.exists || !keySnap.data().keyHash ||
+          !verifyPbkdf2(secret, keySnap.data().keySalt, keySnap.data().keyHash)) {
+        return json(401, { error: "Incorrect Admin Key." });
+      }
+      await clearAttempts(syncCode, lockKey);
+      const acctSnap = await dataRef.doc("teacherAccounts").get();
+      const accounts = acctSnap.exists ? (acctSnap.data().teacherAccounts || []) : [];
+      const uids = ["admin-" + syncCode].concat(accounts.map(t => "teacher-" + syncCode + "-" + t.id));
+      let revoked = 0;
+      await Promise.all(uids.map(uid =>
+        admin.auth().revokeRefreshTokens(uid).then(() => { revoked++; }).catch(() => {})
+      ));
+      return json(200, { ok: true, revoked });
+    }
+
+    // ---- Teacher / leadership / bursar ---------------------------------
+    // Verified against the hashed PIN stored in teacherAccounts. Falls back to
+    // legacy plaintext PINs and migrates them to a hash on success.
     if (actorType === "teacher") {
       const lockKey = "teacher:" + id;
-      const lockedFor = await checkLockout(syncCode, lockKey);
+      const lockedFor = await reserveAttempt(syncCode, lockKey);
       if (lockedFor > 0) return lockedResponse(lockedFor);
 
       const acctRef = dataRef.doc("teacherAccounts");
@@ -172,24 +266,21 @@ exports.handler = async (event) => {
       const accounts = acctSnap.exists ? (acctSnap.data().teacherAccounts || []) : [];
       const teacher = accounts.find(t => t.id === id);
       if (!teacher) {
-        await recordFailedAttempt(syncCode, lockKey);
-        return { statusCode: 401, headers: CORS_HEADERS, body: JSON.stringify({ error: "Incorrect Staff ID or PIN." }) };
+        return json(401, { error: "Incorrect Staff ID or PIN." });
       }
       let verified = false;
       if (teacher.pinHash && teacher.pinSalt) {
         verified = verifyPbkdf2(secret, teacher.pinSalt, teacher.pinHash);
-      } else if (String(teacher.pin) === String(secret)) {
+      } else if (teacher.pin !== undefined && safeEqualText(secret, teacher.pin)) {
         verified = true;
-        const salt = crypto.randomBytes(16).toString("hex");
-        const derived = crypto.pbkdf2Sync(String(secret), Buffer.from(salt, "hex"), 210000, 32, "sha256").toString("hex");
-        teacher.pinHash = derived;
+        const { hash, salt } = newHash(secret);
+        teacher.pinHash = hash;
         teacher.pinSalt = salt;
         delete teacher.pin;
         await acctRef.set({ teacherAccounts: accounts }, { merge: true });
       }
       if (!verified) {
-        await recordFailedAttempt(syncCode, lockKey);
-        return { statusCode: 401, headers: CORS_HEADERS, body: JSON.stringify({ error: "Incorrect Staff ID or PIN." }) };
+        return json(401, { error: "Incorrect Staff ID or PIN." });
       }
       await clearAttempts(syncCode, lockKey);
       const token = await admin.auth().createCustomToken("teacher-" + syncCode + "-" + id, {
@@ -197,16 +288,13 @@ exports.handler = async (event) => {
         role: teacher.role || "teacher",
         staffId: id
       });
-      return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify({ token }) };
+      return json(200, { token });
     }
 
-    // ---- Student: verified against the hashed password/RRR stored on
-    // their record in core. Falls back to legacy plaintext passwords (from
-    // before hashing was added) and migrates them to a hash right here on
-    // success, so plaintext never lingers past this login.
+    // ---- Student -------------------------------------------------------
     if (actorType === "student") {
       const lockKey = "student:" + id;
-      const lockedFor = await checkLockout(syncCode, lockKey);
+      const lockedFor = await reserveAttempt(syncCode, lockKey);
       if (lockedFor > 0) return lockedResponse(lockedFor);
 
       const coreRef = dataRef.doc("core");
@@ -215,24 +303,21 @@ exports.handler = async (event) => {
       const students = coreData.students || [];
       const student = students.find(s => s.id === id);
       if (!student) {
-        await recordFailedAttempt(syncCode, lockKey);
-        return { statusCode: 401, headers: CORS_HEADERS, body: JSON.stringify({ error: "Incorrect Student ID or password." }) };
+        return json(401, { error: "Incorrect Student ID or password." });
       }
       let verified = false;
       if (student.passwordHash && student.passwordSalt) {
         verified = verifyPbkdf2(secret, student.passwordSalt, student.passwordHash);
-      } else if (String(student.password) === String(secret)) {
+      } else if (student.password !== undefined && safeEqualText(secret, student.password)) {
         verified = true;
-        const salt = crypto.randomBytes(16).toString("hex");
-        const derived = crypto.pbkdf2Sync(String(secret), Buffer.from(salt, "hex"), 210000, 32, "sha256").toString("hex");
-        student.passwordHash = derived;
+        const { hash, salt } = newHash(secret);
+        student.passwordHash = hash;
         student.passwordSalt = salt;
         delete student.password;
         await coreRef.set({ students }, { merge: true });
       }
       if (!verified) {
-        await recordFailedAttempt(syncCode, lockKey);
-        return { statusCode: 401, headers: CORS_HEADERS, body: JSON.stringify({ error: "Incorrect Student ID or password." }) };
+        return json(401, { error: "Incorrect Student ID or password." });
       }
       await clearAttempts(syncCode, lockKey);
       const token = await admin.auth().createCustomToken("student-" + syncCode + "-" + id, {
@@ -240,12 +325,12 @@ exports.handler = async (event) => {
         role: "student",
         studentId: id
       });
-      return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify({ token }) };
+      return json(200, { token });
     }
 
-    return { statusCode: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: "Unknown login type." }) };
+    return json(400, { error: "Unknown login type." });
   } catch (err) {
     console.error(err);
-    return { statusCode: 500, headers: CORS_HEADERS, body: JSON.stringify({ error: "Server error. Try again." }) };
+    return json(500, { error: "Server error. Try again." });
   }
 };
