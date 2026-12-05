@@ -216,7 +216,11 @@ exports.handler = async (event) => {
         ok = verifyPbkdf2(secret, keySnap.data().keySalt, keySnap.data().keyHash);
       } else {
         const setup = process.env.SETUP_TOKEN;
-        ok = !!setup && setup.length >= 16 && safeEqualText(secret, setup);
+        if (!setup || setup.length < 16) {
+          // Not a secret: tells the owner the server setup is incomplete.
+          return json(503, { error: "The server has no valid SETUP_TOKEN yet (it must exist and be at least 16 characters). Add or fix it in Netlify > Environment variables, then deploy the site again." });
+        }
+        ok = safeEqualText(secret, setup);
       }
       if (!ok) {
         return json(401, { error: keySnap.exists ? "Current Admin Key is incorrect." : "Setup token is incorrect." });
