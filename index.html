@@ -654,7 +654,7 @@ function isCoreSubject(cls, sub, stream){
 // the admin unticked for them (skipSubjects). Core subjects always count.
 // Nursery / Primary classes are headed by the Head Teacher, not the Principal.
 function isPrimarySectionClass(cls){
-  return /^\s*(creche|crèche|day\s?care|play\s?group|pre[\s-]?(nursery|school|k)|kg(?![a-z])|k\.g|kindergarten|reception|nursery|primary|pry(?![a-z])|basic\s*[1-6](?!\d)|grade\s*[1-6](?!\d))/i.test(String(cls || ""));
+  return /^\s*(creche|crèche|prep(?:aratory)?(?![a-z])|day\s?care|play\s?group|pre[\s-]?(nursery|school|k)|kg(?![a-z])|k\.g|kindergarten|reception|nursery|primary|pry(?![a-z])|basic\s*[1-6](?!\d)|grade\s*[1-6](?!\d))/i.test(String(cls || ""));
 }
 function headTitleFor(cls){ return isPrimarySectionClass(cls) ? "Head Teacher" : "Principal"; }
 function getSubjectsForClass(stu, classSubjects){
