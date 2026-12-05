@@ -596,6 +596,16 @@ function attendanceStatsFor(className, stream, term, session){
   });
   return { daysOpened, presentCount };
 }
+// Opened / Present on the result sheet. Order of preference:
+// 1) a number typed for this student, 2) a number typed for the whole term,
+// 3) the count taken from the attendance register.
+function attendanceForReport(stuId, term, session, rem, attRaw, manualMap){
+  const has = v => v !== undefined && v !== null && String(v).trim() !== "";
+  const m = (manualMap && manualMap[term + "|" + session]) || {};
+  let opened = has(rem && rem.timesOpened) ? rem.timesOpened : (has(m.opened) ? m.opened : (attRaw.daysOpened || ""));
+  let present = has(rem && rem.timesPresent) ? rem.timesPresent : (attRaw.daysOpened ? (attRaw.presentCount[stuId] || 0) : "");
+  return { daysOpened: opened, timesPresent: present };
+}
 function ordinal(n){
   const s = ["th","st","nd","rd"], v = n % 100;
   return n + (s[(v-20)%10] || s[v] || s[0]);
@@ -644,7 +654,7 @@ function isCoreSubject(cls, sub, stream){
 // the admin unticked for them (skipSubjects). Core subjects always count.
 // Nursery / Primary classes are headed by the Head Teacher, not the Principal.
 function isPrimarySectionClass(cls){
-  return /^\s*(nursery|primary|pry|kg\b|kindergarten|creche|crèche|reception|pre-?school)/i.test(String(cls || ""));
+  return /^\s*(creche|crèche|day\s?care|play\s?group|pre[\s-]?(nursery|school|k)|kg(?![a-z])|k\.g|kindergarten|reception|nursery|primary|pry(?![a-z])|basic\s*[1-6](?!\d)|grade\s*[1-6](?!\d))/i.test(String(cls || ""));
 }
 function headTitleFor(cls){ return isPrimarySectionClass(cls) ? "Head Teacher" : "Principal"; }
 function getSubjectsForClass(stu, classSubjects){
@@ -842,7 +852,7 @@ function buildReportCardPage(stu, term, session){
   const percentage = percentageNum.toFixed(1);
   const cumAvg = cumulativeAverageForTerm(stu.id, term, session);
   const attRaw = attendanceStatsFor(stu.className, stu.stream, term, session);
-  const attStats = { daysOpened: attRaw.daysOpened, timesPresent: attRaw.daysOpened ? (attRaw.presentCount[stu.id]||0) : "" };
+  const attStats = attendanceForReport(stu.id, term, session, rem, attRaw, schoolData.manualTermAttendance);
 
   const fmRemark  = rem.formMasterRemark && rem.formMasterRemark.trim()
     ? rem.formMasterRemark
@@ -939,10 +949,10 @@ function buildReportCardPage(stu, term, session){
       <label>Term</label><div class="ul" style="min-width:70px;">${term}</div>
       <label>Year</label><div class="ul" style="min-width:70px;">${session}</div>
     </div>
-    <div class="ir">
+    ${schoolData.showAttendanceOnReport !== false ? `<div class="ir">
       <label>No. of Times School Opened</label><div class="ul" style="min-width:36px;">${attStats.daysOpened || ""}</div>
       <label>No. of Times Present</label><div class="ul" style="min-width:36px;">${attStats.timesPresent}</div>
-    </div>
+    </div>` : ""}
     <div class="ir">
       <label>Next Term Begins on</label><div class="ul" style="min-width:150px;">${formatOrdinalDate(schoolData.resumptionDate)}</div>
     </div>
@@ -1028,7 +1038,7 @@ function buildReportCardPage(stu, term, session){
 let schoolData = { students:[], scores:[], skills:[], remarks:[], classSubjects:{}, classCore:{},
   schoolName:"", schoolInfo:"", schoolVision:"", schoolLogo:null, schoolStamp:null,
   principalSignature:null, reportCardColor:"#1565C0", principalName:"", teacherSignatures:{}, formMasters:{}, resumptionDate:"",
-  fees:{}, feeStructure:{}, attendance:{}, announcements:[], resultsPublished:{}, reportWatermarkEnabled:false, cumulativeAverageEnabled:false,
+  fees:{}, feeStructure:{}, attendance:{}, announcements:[], resultsPublished:{}, reportWatermarkEnabled:false, cumulativeAverageEnabled:false, showAttendanceOnReport:true, manualTermAttendance:{},
   assessmentConfig:{ cas:[{label:"CA1",max:10},{label:"CA2",max:10},{label:"CA3",max:20}], examLabel:"Exam", examMax:60 },
   gradingScale:[
     {grade:"A", min:70, max:100, remark:"Excellent"},
@@ -1142,6 +1152,8 @@ async function loadStudentPortalDataAndEnter(code, id){
     announcements: announceDoc.announcements || [],
     resultsPublished: settings.resultsPublished || {},
     reportWatermarkEnabled: !!settings.reportWatermarkEnabled,
+    showAttendanceOnReport: settings.showAttendanceOnReport !== false,
+    manualTermAttendance: settings.manualTermAttendance || {},
     cumulativeAverageEnabled: !!settings.cumulativeAverageEnabled,
     assessmentConfig: settings.assessmentConfig || schoolData.assessmentConfig,
     gradingScale: settings.gradingScale || schoolData.gradingScale,
