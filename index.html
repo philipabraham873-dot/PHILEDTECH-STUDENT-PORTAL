@@ -465,6 +465,10 @@ function initFirebase(){
   fbDb = firebase.firestore();
 }
 
+function classResultFor(term, session){
+  return (schoolData.classResults && schoolData.classResults[term + "|" + session]) ||
+    { classSize: 1, position: null, outOf: 1, subjectPositions: {}, attendance: { daysOpened: "", timesPresent: "" }, cumulativeAverage: null };
+}
 function classUsesStreams(cls){ return cls.startsWith("SSS2") || cls.startsWith("SSS3"); }
 
 // Turns a list already sorted best-to-worst into class positions using
@@ -533,18 +537,8 @@ function studentPercentageForTerm(studentId, term, session){
   return (total/(subs.length*100))*100;
 }
 
-// Session-to-date average as of `term`, matching the admin app's
-// cumulativeAverageForTerm(). Returns null if the setting is off, the term
-// is 1st Term (nothing to accumulate yet), or no term has scores yet.
-function cumulativeAverageForTerm(studentId, term, session){
-  if(!schoolData.cumulativeAverageEnabled) return null;
-  const idx = TERM_ORDER.indexOf(term);
-  if(idx <= 0) return null;
-  const termsSoFar = TERM_ORDER.slice(0, idx+1);
-  const pcts = termsSoFar.map(t => studentPercentageForTerm(studentId, t, session)).filter(p => p !== null);
-  if(!pcts.length) return null;
-  return { value: pcts.reduce((a,b)=>a+b,0)/pcts.length, termsIncluded: termsSoFar.filter(t=>studentPercentageForTerm(studentId,t,session)!==null) };
-}
+// Cumulative average, attendance and class rank are now precomputed by
+// get-my-results.js — see classResultFor() above.
 
 // Same tolerant CA reader the admin app uses: reads the new configurable
 // {ca:[...]} array when present, and falls back to the legacy ca1/ca2/ca3
@@ -571,41 +565,6 @@ function assessmentExamLabel(){ return (schoolData.assessmentConfig && schoolDat
 // {studentId:status} map with no term/session — treat those as belonging to
 // whatever term/session is currently active, same as attendanceDayRecord() in
 // the admin app.
-function attendanceDayRecord(date){
-  const rec = schoolData.attendance[date];
-  if(!rec) return null;
-  if(rec.marks) return rec;
-  return { term: schoolData.currentTerm, session: schoolData.currentSession, marks: rec };
-}
-function attendanceStatsFor(className, stream, term, session){
-  const classStudents = schoolData.students.filter(s => s.className===className && (!classUsesStreams(className) || !stream || s.stream===stream));
-  const ids = new Set(classStudents.map(s=>s.id));
-  let daysOpened = 0;
-  const presentCount = {};
-  classStudents.forEach(s=> presentCount[s.id] = 0);
-  Object.keys(schoolData.attendance).forEach(date=>{
-    const rec = attendanceDayRecord(date);
-    if(!rec || rec.term !== term || (rec.session || DEFAULT_SESSION) !== session) return;
-    const markedForClass = Object.keys(rec.marks).some(id => ids.has(id));
-    if(!markedForClass) return;
-    daysOpened++;
-    classStudents.forEach(s=>{
-      const st = rec.marks[s.id];
-      if(st === "Present" || st === "Late") presentCount[s.id]++;
-    });
-  });
-  return { daysOpened, presentCount };
-}
-// Opened / Present on the result sheet. Order of preference:
-// 1) a number typed for this student, 2) a number typed for the whole term,
-// 3) the count taken from the attendance register.
-function attendanceForReport(stuId, term, session, rem, attRaw, manualMap){
-  const has = v => v !== undefined && v !== null && String(v).trim() !== "";
-  const m = (manualMap && manualMap[term + "|" + session]) || {};
-  let opened = has(rem && rem.timesOpened) ? rem.timesOpened : (has(m.opened) ? m.opened : (attRaw.daysOpened || ""));
-  let present = has(rem && rem.timesPresent) ? rem.timesPresent : (attRaw.daysOpened ? (attRaw.presentCount[stuId] || 0) : "");
-  return { daysOpened: opened, timesPresent: present };
-}
 function ordinal(n){
   const s = ["th","st","nd","rd"], v = n % 100;
   return n + (s[(v-20)%10] || s[v] || s[0]);
@@ -838,21 +797,18 @@ function buildReportCardPage(stu, term, session){
   const fmSign = rem.formMasterName || schoolData.formMasters[stu.className] || "";
   const fmSigImg = schoolData.teacherSignatures[stu.className] || "";
 
-  const classStudents = schoolData.students.filter(s => s.className===stu.className && (!classUsesStreams(stu.className) || s.stream===stu.stream));
-  const classRanked = classStudents.map(s => {
-    const sSubs = getSubjectsForClass(s, schoolData.classSubjects);
-    const sScores = schoolData.scores.filter(sc => sc.studentId===s.id && sameTermSession(sc, term, session, DEFAULT_SESSION) && sSubs.includes(sc.subject));
-    const total = sScores.reduce((a,b)=>a+(parseFloat(b.total)||0),0);
-    const count = sScores.length;
-    return { id: s.id, total, avg: sSubs.length>0 ? total/sSubs.length : 0 };
-  }).sort((a,b)=> isSenior ? (b.avg-a.avg || b.total-a.total) : (b.total-a.total)); // ties on average are broken by whoever scored the higher raw total
-  const studentTotal = (classRanked.find(s=>s.id===stu.id)||{total:0}).total;
+  // Class-dependent numbers (position, highest/lowest, attendance, cumulative
+  // average) all come precomputed from get-my-results.js — never recomputed
+  // here from other students' records, because this browser doesn't have them.
+  const cr = classResultFor(term, session);
+  const studentTotal = schoolData.scores
+    .filter(sc => sc.studentId===stu.id && sameTermSession(sc, term, session, DEFAULT_SESSION) && subs.includes(sc.subject))
+    .reduce((a,b)=>a+(parseFloat(b.total)||0),0);
   const subjectCount = subs.length; // subjects this student takes (matches the admin report card)
   const percentageNum = subjectCount > 0 ? (studentTotal/(subjectCount*100))*100 : 0;
   const percentage = percentageNum.toFixed(1);
-  const cumAvg = cumulativeAverageForTerm(stu.id, term, session);
-  const attRaw = attendanceStatsFor(stu.className, stu.stream, term, session);
-  const attStats = attendanceForReport(stu.id, term, session, rem, attRaw, schoolData.manualTermAttendance);
+  const cumAvg = cr.cumulativeAverage;
+  const attStats = cr.attendance;
 
   const fmRemark  = rem.formMasterRemark && rem.formMasterRemark.trim()
     ? rem.formMasterRemark
@@ -861,27 +817,9 @@ function buildReportCardPage(stu, term, session){
     ? rem.principalRemark
     : autoRemark(percentageNum, stu.id + term + "principal");
 
-  function getHighestInClass(sub){
-    const stuIds = classStudents.map(s=>s.id);
-    const scs = schoolData.scores.filter(s=>stuIds.includes(s.studentId)&&s.subject===sub&&sameTermSession(s, term, session, DEFAULT_SESSION));
-    return scs.length?Math.max(...scs.map(s=>s.total)):0;
-  }
-  function getLowestInClass(sub){
-    const stuIds = classStudents.map(s=>s.id);
-    const scs = schoolData.scores.filter(s=>stuIds.includes(s.studentId)&&s.subject===sub&&sameTermSession(s, term, session, DEFAULT_SESSION));
-    return scs.length?Math.min(...scs.map(s=>s.total)):0;
-  }
-  function getSubjectPosition(sub){
-    const ranked = classStudents.map(s => {
-      const sc = schoolData.scores.find(x => x.studentId===s.id && x.subject===sub && sameTermSession(x, term, session, DEFAULT_SESSION));
-      return { id: s.id, total: sc ? (parseFloat(sc.total)||0) : null };
-    }).filter(r => r.total !== null).sort((a,b) => b.total - a.total);
-    const idx = ranked.findIndex(r => r.id === stu.id);
-    if(idx === -1) return "";
-    const myTotal = ranked[idx].total;
-    const ahead = ranked.filter(r => r.total > myTotal).length;
-    return ordinal(ahead + 1);
-  }
+  function getHighestInClass(sub){ return (cr.subjectPositions[sub] && cr.subjectPositions[sub].highest) || 0; }
+  function getLowestInClass(sub){ return (cr.subjectPositions[sub] && cr.subjectPositions[sub].lowest) || 0; }
+  function getSubjectPosition(sub){ return (cr.subjectPositions[sub] && cr.subjectPositions[sub].position) || ""; }
 
   const allSkillNames = [...affectiveSkills, ...psychomotorSkills];
   function skillRating(name){
@@ -945,7 +883,7 @@ function buildReportCardPage(stu, term, session){
       <label>Sex</label><div class="ul" style="min-width:36px;">${stu.sex||""}</div>
     </div>
     <div class="ir">
-      <label>No. in Class</label><div class="ul" style="min-width:40px;">${classStudents.length}</div>
+      <label>No. in Class</label><div class="ul" style="min-width:40px;">${cr.classSize}</div>
       <label>Term</label><div class="ul" style="min-width:70px;">${term}</div>
       <label>Year</label><div class="ul" style="min-width:70px;">${session}</div>
     </div>
@@ -1089,34 +1027,32 @@ async function verifySecret(secret, saltHex, expectedHash){
 // with a user-facing message on failure.
 async function loadStudentPortalDataAndEnter(code, id){
   const schoolRef = fbDb.collection("schools").doc(code).collection("data");
-  const [coreSnap, settingsSnap, brandingSnap, subjectsSnap, teacherSigSnap, feesSnap, announceSnap, attendanceSnap] = await Promise.all([
-    schoolRef.doc("core").get(),
+  const idToken = await firebase.auth().currentUser.getIdToken();
+  // Own data + precomputed rank numbers come from get-my-results.js — this
+  // browser never downloads the whole school's students, scores or fees.
+  // See that function for what it does and why.
+  const [myRes, settingsSnap, brandingSnap, teacherSigSnap, announceSnap] = await Promise.all([
+    fetch("https://philedtech-student-portal.netlify.app/.netlify/functions/get-my-results", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + idToken },
+      body: JSON.stringify({ syncCode: code })
+    }).then(res => res.json().then(data => ({ ok: res.ok, data }))),
     schoolRef.doc("settings").get(),
     schoolRef.doc("branding").get(),
-    schoolRef.doc("subjects").get(),
     schoolRef.doc("teacherSignatures").get(),
-    schoolRef.doc("fees").get(),
-    schoolRef.doc("announcements").get(),
-    schoolRef.doc("attendance").get()
+    schoolRef.doc("announcements").get()
   ]);
 
-  if(!coreSnap.exists){
-    throw new Error("School Portal Code not found. Check the code with your school — and make sure they have Multi-Device Sync switched on.");
+  if(!myRes.ok){
+    throw new Error(myRes.data.error || "Could not load your results. Check with your school that Multi-Device Sync is switched on.");
   }
+  const my = myRes.data;
+  const student = my.student;
 
-  const core = coreSnap.data() || {};
   const settings = settingsSnap.exists ? settingsSnap.data() : {};
   const branding = brandingSnap.exists ? brandingSnap.data() : {};
-  const subjectsDoc = subjectsSnap.exists ? subjectsSnap.data() : {};
   const teacherSigs = teacherSigSnap.exists ? teacherSigSnap.data() : {};
-  const feesDoc = feesSnap.exists ? feesSnap.data() : {};
   const announceDoc = announceSnap.exists ? announceSnap.data() : {};
-  const attendanceDoc = attendanceSnap.exists ? attendanceSnap.data() : {};
-
-  const student = (core.students || []).find(s => s.id === id);
-  if(!student){
-    throw new Error("Student ID not found for this school.");
-  }
 
   const schoolTerm = settings.currentTerm || "";
   const schoolSession = settings.currentSession || "";
@@ -1128,12 +1064,15 @@ async function loadStudentPortalDataAndEnter(code, id){
 
   portalCode = code;
   schoolData = {
-    students: core.students || [],
-    scores: core.scores || [],
-    skills: core.skills || [],
-    remarks: core.remarks || [],
-    classSubjects: subjectsDoc.classSubjects || {},
-    classCore: subjectsDoc.classCore || {},
+    students: [student], // this student's own record only — see get-my-results.js
+    scores: my.scores || [],
+    skills: my.skills || [],
+    remarks: my.remarks || [],
+    classSubjects: my.classSubjects || {},
+    classCore: my.classCore || {},
+    // Precomputed class-ranking numbers for published terms — never the
+    // other students' records those numbers were worked out from.
+    classResults: my.results || {},
     schoolName: settings.schoolName || "School",
     schoolInfo: settings.schoolInfo || "",
     schoolVision: settings.schoolVision || "",
@@ -1145,10 +1084,10 @@ async function loadStudentPortalDataAndEnter(code, id){
     principalSignature: normalizeAsset(branding.principalSignature),
     reportCardColor: (branding.reportCardColor && /^#[0-9a-fA-F]{3,6}$/.test(branding.reportCardColor)) ? branding.reportCardColor : "#1565C0",
     teacherSignatures: teacherSigs.teacherSignatures || {},
-    fees: feesDoc.fees || {},
-    feeStructure: feesDoc.feeStructure || {},
-    discounts: feesDoc.discounts || {},
-    attendance: attendanceDoc.attendance || {},
+    fees: my.fees || {},
+    feeStructure: my.feeStructure || {},
+    discounts: my.discounts || {},
+    attendance: {}, // no longer read directly — see classResults[key].attendance
     announcements: announceDoc.announcements || [],
     resultsPublished: settings.resultsPublished || {},
     reportWatermarkEnabled: !!settings.reportWatermarkEnabled,
@@ -1645,31 +1584,17 @@ function renderResult(){
     return;
   }
 
-  // Class ranking (matches the admin app's report sheet logic)
-  const classmates = schoolData.students.filter(s => s.className===stu.className && (!classUsesStreams(stu.className) || !stu.stream || s.stream===stu.stream));
-  const ranked = classmates.map(s=>{
-    const sSubs = getSubjectsForClass(s, schoolData.classSubjects);
-    const sScores = schoolData.scores.filter(sc => sc.studentId===s.id && sameTermSession(sc, term, session, DEFAULT_SESSION) && sSubs.includes(sc.subject));
-    const total = sScores.reduce((a,b)=>a+(parseFloat(b.total)||0),0);
-    return { id: s.id, total, avg: sSubs.length>0 ? total/sSubs.length : 0 };
-  }).sort((a,b)=> isSenior ? (b.avg-a.avg || b.total-a.total) : (b.total-a.total)); // ties on average are broken by whoever scored the higher raw total
-  const myTotal = (ranked.find(r=>r.id===stu.id)||{total:0}).total;
-  const myRankIdx = ranked.findIndex(r=>r.id===stu.id);
-  const position = computeRanks(ranked)[myRankIdx];
-  const outOf = ranked.length;
+  // Class ranking — precomputed server-side (get-my-results.js), since this
+  // browser no longer has classmates' records to compute it from itself.
+  const cr = classResultFor(term, session);
+  const myTotal = myRows.reduce((a,{sc})=>a+(parseFloat(sc.total)||0),0);
+  const position = cr.position;
+  const outOf = cr.outOf;
   const percentage = subs.length ? (myTotal / (subs.length*100) * 100) : 0;
   const overallGrade = getGrade(percentage);
 
   function subjectPosition(sub){
-    const subRanked = classmates.map(s=>{
-      const sc = schoolData.scores.find(x => x.studentId===s.id && x.subject===sub && sameTermSession(x, term, session, DEFAULT_SESSION));
-      return { id: s.id, total: sc ? (parseFloat(sc.total)||0) : null };
-    }).filter(r=>r.total!==null).sort((a,b)=>b.total-a.total);
-    const idx = subRanked.findIndex(r=>r.id===stu.id);
-    if(idx===-1) return "—";
-    const myT = subRanked[idx].total;
-    const ahead = subRanked.filter(r=>r.total>myT).length;
-    return ordinal(ahead+1);
+    return (cr.subjectPositions[sub] && cr.subjectPositions[sub].position) || "—";
   }
 
   const rowsHtml = myRows.map(({subject, sc})=>{
